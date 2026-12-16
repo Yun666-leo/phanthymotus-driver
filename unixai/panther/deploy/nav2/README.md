@@ -36,11 +36,11 @@ deployed host files to a forward-first policy with limited safe reverse:
 - MPPI `CostCritic.consider_footprint` is set to `true`, so trajectories are
   checked with the configured full footprint rather than only a center-point
   approximation.
-- Global and local costmap `robot_radius` values are set to `0.395 m`.
+- Global and local costmap `robot_radius` values are set to `0.35 m`.
 - Local and global costmap `inflation_radius` values are set to `0.47 m` so
   the planner receives a conservative centerline corridor.
 - The global planning costmap uses an empty footprint, so it uses the
-  `0.395 m` circular radius.
+  `0.35 m` circular radius.
 - The global planning costmap adds a separate `clearance_layer` using a
   second `InflationLayer` with `inflation_radius: 0.90` and
   `cost_scaling_factor: 1.5`. It adds ordinary traversable cost outside the
@@ -66,16 +66,17 @@ deployed host files to a forward-first policy with limited safe reverse:
 
 ## Rotation footprint
 
-The patch sets a `0.395 m` robot radius and `0.47 m` inflation radius. The
+The patch sets a `0.35 m` robot radius and `0.47 m` inflation radius. The
 global planning costmap uses an empty footprint, so SmacPlanner2D plans with
 the circular radius. The local control costmap keeps the arms-stowed
 `0.45 m by 0.65 m` rectangular footprint, so MPPI checks the actual body shape at
 runtime.
 
 The controlled-spatial driver validates every planned path and rotation sweep
-against the same `0.45 m by 0.65 m` rectangular envelope. The `0.395 m` planner
-radius is the rectangle's half-diagonal, so SmacPlanner2D treats the body
-conservatively for every possible yaw. Physical footprint rejection uses
+against the same `0.45 m by 0.65 m` rectangular envelope. The `0.35 m` planner
+radius is smaller than the rectangle's `0.395 m` half-diagonal, so it improves
+narrow-passage planning while the full rectangular preflight remains the
+geometric guard. Physical footprint rejection uses
 `collision_cost_threshold: 254`; inflated cost 253 is not treated as a solid
 wall.
 

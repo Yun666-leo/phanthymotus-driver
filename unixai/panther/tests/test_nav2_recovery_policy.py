@@ -156,7 +156,7 @@ class Nav2RecoveryPolicyTest(unittest.TestCase):
         self.assertNotIn("inflation_radius: 0.25", patched)
         self.assertNotIn("inflation_radius: 0.55", patched)
         self.assertNotIn("inflation_radius: 0.60", patched)
-        self.assertEqual(patched.count("robot_radius: 0.395"), 2)
+        self.assertEqual(patched.count("robot_radius: 0.35"), 2)
         self.assertNotIn("robot_radius: 0.40", patched)
         self.assertNotIn("robot_radius: 0.25", patched)
         self.assertEqual(patched.count('footprint: "[ [0.225, 0.325]'), 1)

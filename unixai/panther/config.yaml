@@ -202,6 +202,7 @@ plugins:
     # corridor before allowing MPPI to plan a detour.
     nav2_obstacle_gate:
       enabled: true
+      start_pose_timeout_s: 1.1
       front_edge_m: 0.325
       lookahead_m: 1.00
       half_width_m: 0.325
@@ -221,7 +222,8 @@ plugins:
       escape_max_s: 5.0
       # Recheck the full rotation sweep while shifting toward the clearer side.
       rotation_escape_shift_m: 0.60
-      rotation_escape_attempt_limit: 2
+      rotation_escape_attempt_limit: 10
+      escape_reselect_limit: 10
     nav2_path_preflight:
       enabled: true
       planner_id: "GridBased_SmacPlanner2D_Planner"

@@ -68,7 +68,28 @@ class RotationEscapeTests(unittest.TestCase):
         settings = MODULE.nav2_obstacle_settings({})
         self.assertEqual(settings["escape_speed_mps"], 0.15)
         self.assertEqual(settings["rotation_escape_shift_m"], 0.60)
-        self.assertEqual(settings["rotation_escape_attempt_limit"], 2)
+        self.assertEqual(settings["rotation_escape_attempt_limit"], 10)
+        self.assertEqual(settings["escape_reselect_limit"], 10)
+        configured = MODULE.nav2_obstacle_settings({
+            "nav2_obstacle_gate": {
+                "rotation_escape_attempt_limit": 10,
+                "escape_reselect_limit": 10,
+            },
+        })
+        self.assertEqual(configured["rotation_escape_attempt_limit"], 10)
+        self.assertEqual(configured["escape_reselect_limit"], 10)
+        with self.assertRaises(ValueError):
+            MODULE.nav2_obstacle_settings({
+                "nav2_obstacle_gate": {
+                    "rotation_escape_attempt_limit": 11,
+                },
+            })
+        with self.assertRaises(ValueError):
+            MODULE.nav2_obstacle_settings({
+                "nav2_obstacle_gate": {
+                    "escape_reselect_limit": 21,
+                },
+            })
         self.assertEqual(settings["footprint_half_length_m"], 0.225)
         self.assertEqual(settings["footprint_half_width_m"], 0.325)
 
@@ -131,6 +152,233 @@ class RotationEscapeTests(unittest.TestCase):
         self.assertIsNotNone(candidate)
         self.assertGreater(candidate["translation_y"], 0.0)
         self.assertGreater(candidate["distance_m"], 0.0)
+
+    def test_unsafe_translation_scan_can_choose_bounded_reverse(self):
+        message = make_costmap()
+        pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+
+        def hazard_for(_message, sample, _half_length, _half_width):
+            return 100 if abs(sample["x"]) < 1e-9 and abs(sample["y"]) < 1e-9 else 0
+
+        def clear_only_behind(_message, sample, _half_length, _half_width, _threshold):
+            return sample["x"] <= -0.05 and abs(sample["y"]) < 1e-9
+
+        with _mock.patch.object(
+                MODULE, "rectangular_footprint_hazard", side_effect=hazard_for), \
+                _mock.patch.object(
+                    MODULE,
+                    "rectangular_footprint_clear",
+                    side_effect=clear_only_behind):
+            candidate = MODULE.unsafe_translation_escape_candidate(
+                message,
+                pose,
+                half_length=0.225,
+                half_width=0.325,
+                threshold=254,
+                scan_step_rad=math.radians(15.0),
+                max_distance_m=0.60,
+                sample_step_m=0.05,
+            )
+
+        self.assertIsNotNone(candidate)
+        self.assertLess(candidate["translation_x"], 0.0)
+        self.assertAlmostEqual(candidate["translation_y"], 0.0)
+        self.assertLessEqual(candidate["distance_m"], 0.60)
+
+    def test_planner_start_clear_requires_physical_and_center_clearance(self):
+        message = make_costmap()
+        for index in range(-20, 21):
+            set_cost(message, index * 0.05, -0.30, value=254)
+        set_cost(message, 0.0, 0.0, value=253)
+        blocked = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        clear = {"x": 0.0, "y": 0.40, "yaw": 0.0}
+
+        self.assertFalse(MODULE.nav2_escape_start_clear(
+            message, blocked, 0.225, 0.325))
+        self.assertTrue(MODULE.nav2_escape_start_clear(
+            message, clear, 0.225, 0.325))
+
+    def test_lateral_escape_moves_when_only_local_footprint_is_clear(self):
+        local = make_costmap()
+        global_map = make_costmap()
+        global_map.header.frame_id = "map"
+        for index in range(-20, 21):
+            set_cost(global_map, index * 0.05, -0.30, value=254)
+        set_cost(global_map, 0.0, 0.0, value=253)
+        plugin = make_plugin(local)
+        plugin.pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        plugin.pose_received = time.monotonic()
+        plugin.global_costmap = global_map
+        plugin.global_costmap_received = time.monotonic()
+        plugin.global_costmap_raw = global_map
+        plugin.global_costmap_raw_received = time.monotonic()
+        plugin._publish_escape_cmd = Mock()
+        plugin._resume_nav2_after_escape = Mock()
+        nav = {
+            "action_id": "local-clear-global-blocked",
+            "mode": "nav2",
+            "state": "escaping",
+            "attempt": 1,
+            "escape_stage": "lateral",
+            "escape_side": "left",
+            "escape_heading": 0.0,
+            "escape_path_heading": 0.0,
+            "escape_start_x": 0.0,
+            "escape_start_y": 0.0,
+            "escape_shift_limit_m": 0.60,
+            "escape_deadline": time.monotonic() + 5.0,
+        }
+        plugin.nav = nav
+
+        plugin._nav2_lethal_escape_tick(nav)
+
+        plugin._publish_escape_cmd.assert_called_once_with(0.0, 0.15, 0.0)
+        plugin._resume_nav2_after_escape.assert_not_called()
+        self.assertEqual(nav["escape_stage"], "lateral")
+
+    def test_rotation_escape_does_not_resume_with_blocked_planner_start(self):
+        local = make_costmap()
+        global_map = make_costmap()
+        global_map.header.frame_id = "map"
+        for index in range(-20, 21):
+            set_cost(global_map, index * 0.05, -0.30, value=254)
+        set_cost(global_map, 0.0, 0.0, value=253)
+        plugin = make_plugin(local)
+        plugin.pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        plugin.pose_received = time.monotonic()
+        plugin.global_costmap = global_map
+        plugin.global_costmap_received = time.monotonic()
+        plugin.global_costmap_raw = global_map
+        plugin.global_costmap_raw_received = time.monotonic()
+        plugin._resume_nav2_after_escape = Mock()
+        nav = {
+            "action_id": "rotate-cannot-clear-position",
+            "mode": "nav2",
+            "state": "escaping",
+            "attempt": 1,
+            "escape_stage": "rotate",
+            "escape_heading": 0.0,
+            "escape_path_heading": 0.0,
+            "escape_start_x": 0.0,
+            "escape_start_y": 0.0,
+            "escape_deadline": time.monotonic() + 5.0,
+        }
+        plugin.nav = nav
+
+        plugin._nav2_lethal_escape_tick(nav)
+
+        plugin._resume_nav2_after_escape.assert_not_called()
+        self.assertEqual(nav["state"], "blocked_waiting")
+        self.assertIn("Planner start conflict remained", plugin.last_error)
+
+    def test_rotate_failure_reselects_bounded_safe_reverse(self):
+        local = make_costmap()
+        set_cost(local, -0.225, -0.125, value=255)
+        global_map = make_costmap()
+        global_map.header.frame_id = "map"
+        plugin = make_plugin(local)
+        plugin.global_costmap = global_map
+        plugin.global_costmap_received = time.monotonic()
+        plugin.global_costmap_raw = global_map
+        plugin.global_costmap_raw_received = time.monotonic()
+        plugin._publish_escape_cmd = Mock()
+        plugin._stop_escape_cmd = Mock()
+        plugin._publish_straight_cmd = Mock()
+        plugin._resume_nav2_after_escape = Mock()
+        nav = {
+            "action_id": "rotate-failure-reverse",
+            "mode": "nav2",
+            "state": "escaping",
+            "attempt": 1,
+            "escape_stage": "rotate",
+            "escape_heading": 0.5,
+            "escape_path_heading": 0.0,
+            "escape_start_x": 0.0,
+            "escape_start_y": 0.0,
+            "escape_reselections": 0,
+            "escape_deadline": time.monotonic() + 5.0,
+        }
+        plugin.nav = nav
+        start_hazard = MODULE.rectangular_footprint_hazard(
+            local,
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            0.225,
+            0.325,
+        )
+        candidate = {
+            "relative_angle": math.pi,
+            "translation_x": -1.0,
+            "translation_y": 0.0,
+            "distance_m": 0.20,
+            "start_hazard": start_hazard,
+        }
+
+        with _mock.patch.object(
+                MODULE,
+                "unsafe_translation_escape_candidate",
+                return_value=candidate):
+            plugin._nav2_lethal_escape_tick(nav)
+
+        self.assertEqual(nav["escape_stage"], "unsafe_translate")
+        self.assertEqual(nav["escape_reselections"], 1)
+        self.assertAlmostEqual(nav["escape_translation_x"], -1.0)
+        self.assertAlmostEqual(nav["escape_translation_distance_m"], 0.20)
+        plugin._stop_escape_cmd.assert_called_once()
+        plugin._publish_straight_cmd.assert_not_called()
+
+        plugin._publish_escape_cmd.reset_mock()
+        plugin._nav2_unsafe_translate_tick(
+            nav,
+            local,
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            global_map,
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        )
+        command = plugin._publish_escape_cmd.call_args
+        self.assertAlmostEqual(command.args[0], -0.15)
+        self.assertEqual(command.args[1], 0.0)
+        self.assertTrue(command.kwargs["allow_reverse"])
+
+    def test_rotate_failure_respects_reselection_limit(self):
+        local = make_costmap()
+        set_cost(local, -0.225, -0.125, value=255)
+        global_map = make_costmap()
+        global_map.header.frame_id = "map"
+        plugin = make_plugin(local)
+        plugin.global_costmap = global_map
+        plugin.global_costmap_received = time.monotonic()
+        plugin.global_costmap_raw = global_map
+        plugin.global_costmap_raw_received = time.monotonic()
+        nav = {
+            "action_id": "rotate-reselect-limit",
+            "mode": "nav2",
+            "state": "escaping",
+            "attempt": 1,
+            "escape_stage": "rotate",
+            "escape_heading": 0.0,
+            "escape_path_heading": 0.0,
+            "escape_start_x": 0.0,
+            "escape_start_y": 0.0,
+            "escape_reselections": 10,
+            "escape_deadline": time.monotonic() + 5.0,
+        }
+        plugin.nav = nav
+        candidate = {
+            "relative_angle": 0.0,
+            "translation_x": 1.0,
+            "translation_y": 0.0,
+            "distance_m": 0.20,
+            "start_hazard": 100,
+        }
+
+        with _mock.patch.object(
+                MODULE,
+                "unsafe_translation_escape_candidate",
+                return_value=candidate):
+            plugin._nav2_lethal_escape_tick(nav)
+
+        self.assertEqual(nav["state"], "blocked_waiting")
+        self.assertIn("footprint is not clear", plugin.last_error)
 
     def test_chooses_open_left_side_over_near_right_wall(self):
         message = make_costmap()
@@ -223,6 +471,32 @@ class RotationEscapeTests(unittest.TestCase):
         self.assertAlmostEqual(
             command.args[1], nav["escape_translation_y"] * 0.15)
         self.assertTrue(command.kwargs["allow_reverse"])
+
+    def test_lethal_escape_uses_full_safe_lateral_clearance(self):
+        local = make_costmap()
+        global_map = make_costmap()
+        global_map.header.frame_id = "map"
+        set_cost(global_map, 0.0, 0.0, value=253)
+        plugin = make_plugin(local)
+        plugin.global_costmap = global_map
+        plugin.global_costmap_received = time.monotonic()
+        plugin.global_costmap_raw = global_map
+        plugin.global_costmap_raw_received = time.monotonic()
+        plugin.pose_received = time.monotonic()
+        nav = {
+            "state": "planning",
+            "target": {"x": 2.0, "y": 0.0, "yaw": 0.0},
+            "obstacle_attempts": 0,
+        }
+        plugin.nav = nav
+
+        started = plugin._begin_nav2_lethal_escape_locked(nav)
+
+        self.assertTrue(started)
+        self.assertEqual(nav["state"], "escaping")
+        self.assertEqual(nav["escape_stage"], "lateral")
+        self.assertEqual(nav["escape_side"], "left")
+        self.assertAlmostEqual(nav["escape_shift_limit_m"], 0.60)
 
     def test_unsafe_escape_reselects_after_hazard_increase(self):
         plugin = make_plugin(make_costmap())

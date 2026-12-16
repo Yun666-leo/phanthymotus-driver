@@ -44,6 +44,8 @@ def normalize_angle(angle):
 
 LOCALIZATION_MAX_ERROR_M = 0.25
 LOCALIZATION_MAX_YAW_ERROR_RAD = math.radians(20.0)
+NAV2_PLANNING_ESCAPE_AFTER_FAILURES = 10
+NAV2_PLANNER_LETHAL_START_COST = 253
 
 
 def pose_matches_localization_seed(pose, seed):
@@ -1206,6 +1208,8 @@ def nav2_obstacle_settings(config):
             'footprint_half_length_m', 0.225, 0.10, 0.50),
         'footprint_half_width_m': (
             'footprint_half_width_m', 0.325, 0.10, 0.50),
+        'start_pose_timeout_s': (
+            'start_pose_timeout_s', 1.1, 0.20, 2.00),
         'hold_s': ('hold_s', 5.0, 0.50, 30.0),
         'clear_reset_s': ('clear_reset_s', 2.0, 0.20, 10.0),
         'cost_threshold': ('cost_threshold', 90, 1, 100),
@@ -1220,14 +1224,20 @@ def nav2_obstacle_settings(config):
         'rotation_escape_shift_m': (
             'rotation_escape_shift_m', 0.60, 0.10, 1.00),
         'rotation_escape_attempt_limit': (
-            'rotation_escape_attempt_limit', 2, 1, 5),
+            'rotation_escape_attempt_limit', 10, 1, 10),
+        'escape_reselect_limit': (
+            'escape_reselect_limit', 10, 1, 20),
     }
     result = {'enabled': enabled}
     for name, (key, default, minimum, maximum) in numeric.items():
         value = raw.get(key, default)
         if isinstance(value, bool):
             raise ValueError(f'nav2_obstacle_gate.{key} must be numeric')
-        integer_keys = {'max_attempts', 'rotation_escape_attempt_limit'}
+        integer_keys = {
+            'max_attempts',
+            'rotation_escape_attempt_limit',
+            'escape_reselect_limit',
+        }
         if name in integer_keys:
             try:
                 numeric_value = int(value)
@@ -1694,6 +1704,21 @@ def rectangular_footprint_hazard(
             elif cost >= 90:
                 hazard += 1
     return hazard
+
+
+def nav2_escape_start_clear(
+        message, pose, half_length, half_width,
+        physical_threshold=254, planner_lethal_cost=253):
+    """Check both physical clearance and the planner's lethal start cell."""
+    if not rectangular_footprint_clear(
+            message,
+            pose,
+            half_length,
+            half_width,
+            physical_threshold):
+        return False
+    cost, reason = costmap_cost_at(message, pose['x'], pose['y'])
+    return not reason and cost < planner_lethal_cost
 
 
 def unsafe_translation_escape_candidate(
@@ -3724,6 +3749,8 @@ class ControlledSpatialPlugin:
                             'rotation_escape_shift_m'],
                         'rotation_escape_attempt_limit': obstacle_settings[
                             'rotation_escape_attempt_limit'],
+                        'escape_reselect_limit': obstacle_settings[
+                            'escape_reselect_limit'],
                         'raw_costmap_available': getattr(self, 'local_costmap_raw', None) is not None,
                         'state': navigation.get('state') if navigation else None,
                         'attempts': navigation.get('obstacle_attempts') if navigation else 0,
@@ -4902,6 +4929,7 @@ class ControlledSpatialPlugin:
             'escape_start_y': None,
             'escape_start_yaw': None,
             'escape_deadline': None,
+            'escape_shift_limit_m': 0.0,
             'escape_translation_x': None,
             'escape_translation_y': None,
             'escape_translation_yaw': None,
@@ -5021,6 +5049,18 @@ class ControlledSpatialPlugin:
             lethal_start_cost = None
             if self.nav2_obstacle_settings['enabled']:
                 lethal_start_cost = self._lethal_start_cost()
+                if (lethal_start_cost is None
+                        and 'Nav2 path planner terminal status 6' in str(exc)):
+                    lethal_start_cost = self._start_cost_above(253)
+            failure_count = nav.get('planning_failures', 0) + 1
+            failure_limit = (
+                failure_count > NAV2_PLANNING_ESCAPE_AFTER_FAILURES)
+            failure_escape = (
+                failure_limit
+                and lethal_start_cost is None
+                and self.nav2_obstacle_settings['enabled']
+                and self._start_cost_above(253) is not None
+            )
             begin_escape = False
             with self.lock:
                 if (self.nav is not nav or cancel_event.is_set()
@@ -5028,11 +5068,23 @@ class ControlledSpatialPlugin:
                     return
                 nav['planning_thread'] = None
                 nav['planning_cancel_event'] = None
-                nav['planning_failures'] = nav.get('planning_failures', 0) + 1
+                nav['planning_failures'] = failure_count
                 nav['last_error'] = f'Nav2 path planning failed: {exc}'
                 self.last_error = nav['last_error']
-                if lethal_start_cost is not None:
+                if (lethal_start_cost is not None
+                        or failure_escape):
                     begin_escape = True
+                    nav['planning_failures'] = 0
+                elif failure_limit:
+                    nav['planning_retry'] = False
+                    nav['obstacle_retry_after'] = None
+                    self._finish(
+                        nav,
+                        'error',
+                        'Nav2 path planning failed more than '
+                        f'{NAV2_PLANNING_ESCAPE_AFTER_FAILURES} times with '
+                        'no current start-footprint conflict',
+                    )
                 else:
                     nav['planning_retry'] = True
                     nav['state'] = 'waiting_retry'
@@ -5739,34 +5791,37 @@ class ControlledSpatialPlugin:
             raw_received = getattr(self, 'global_costmap_raw_received', 0.0)
             current_pose = getattr(self, 'pose', None)
             pose = dict(current_pose) if current_pose is not None else None
+            pose_received = getattr(self, 'pose_received', 0.0)
+        pose_age = (
+            time.monotonic() - pose_received
+            if pose_received else float('inf')
+        )
+        if (pose is None
+                or pose_age
+                > self.nav2_obstacle_settings['start_pose_timeout_s']):
+            return None
         if (raw_message is not None and pose is not None
                 and raw_message.header.frame_id.lstrip('/') == 'map'
                 and self._costmap_age(raw_message, raw_received) <= 1.5):
             threshold = float(threshold)
-            radius = float(self.config.get('lethal_start_radius', 0.37))
-            samples = [(pose['x'], pose['y'])]
-            for index in range(24):
-                angle = 2.0 * math.pi * index / 24.0
-                samples.append((
-                    pose['x'] + math.cos(angle) * radius,
-                    pose['y'] + math.sin(angle) * radius,
-                ))
-            worst = 0
-            for x, y in samples:
-                cost, reason = costmap_cost_at(raw_message, x, y)
-                if reason:
-                    return threshold
-                worst = max(worst, int(cost))
-            return worst if worst >= threshold else None
+            half_length, half_width = self._nav2_collision_footprint()
+            if not rectangular_footprint_clear(
+                    raw_message,
+                    pose,
+                    half_length,
+                    half_width,
+                    threshold):
+                return threshold
+            return None
         if (message is None or pose is None
                 or message.header.frame_id.lstrip('/') != 'map'
                 or self._costmap_age(message, received) > 1.5):
             return None
-        cost, reason = costmap_cost_at(message, pose['x'], pose['y'])
         fallback_threshold = min(
             float(threshold),
             self.nav2_obstacle_settings['escape_cost_threshold'],
         )
+        cost, reason = costmap_cost_at(message, pose['x'], pose['y'])
         if reason or cost < fallback_threshold:
             return None
         return cost
@@ -5775,6 +5830,46 @@ class ControlledSpatialPlugin:
         settings = getattr(self, 'nav2_path_preflight_settings', None) or {}
         return self._start_cost_above(
             settings.get('collision_cost_threshold', 254))
+
+    def _nav2_escape_start_clear(self):
+        with self.lock:
+            current_pose = getattr(self, 'pose', None)
+            pose = dict(current_pose) if current_pose is not None else None
+            pose_received = getattr(self, 'pose_received', 0.0)
+            raw_message = getattr(self, 'global_costmap_raw', None)
+            raw_received = getattr(self, 'global_costmap_raw_received', 0.0)
+            message = getattr(self, 'global_costmap', None)
+            received = getattr(self, 'global_costmap_received', 0.0)
+        pose_age = (
+            time.monotonic() - pose_received
+            if pose_received else float('inf')
+        )
+        if (pose is None
+                or pose_age
+                > self.nav2_obstacle_settings['start_pose_timeout_s']):
+            return False
+        if (raw_message is None
+                or raw_message.header.frame_id.lstrip('/') != 'map'
+                or self._costmap_age(raw_message, raw_received) > 1.5):
+            raw_message = None
+        if (message is None
+                or message.header.frame_id.lstrip('/') != 'map'
+                or self._costmap_age(message, received) > 1.5):
+            message = None
+        start_message = raw_message if raw_message is not None else message
+        if start_message is None:
+            return False
+        half_length, half_width = self._nav2_collision_footprint()
+        return nav2_escape_start_clear(
+            start_message,
+            pose,
+            half_length,
+            half_width,
+            float(
+                self.nav2_path_preflight_settings[
+                    'collision_cost_threshold']),
+            NAV2_PLANNER_LETHAL_START_COST,
+        )
 
     def _begin_nav2_lethal_escape_locked(self, nav):
         with self.lock:
@@ -5824,8 +5919,16 @@ class ControlledSpatialPlugin:
                 float(path_settings['collision_cost_threshold']),
             )
             if current_clear:
-                lateral = lateral_escape_candidate(
-                    local_message, local_pose, self.nav2_obstacle_settings)
+                lateral = lateral_rotation_escape_candidate(
+                    local_message,
+                    local_pose,
+                    half_length,
+                    half_width,
+                    float(path_settings['collision_cost_threshold']),
+                    float(self.nav2_obstacle_settings[
+                        'rotation_escape_shift_m']),
+                    float(path_settings['sample_step_m']),
+                )
                 if lateral is None:
                     candidate = lethal_escape_candidate(
                         local_message,
@@ -5867,12 +5970,14 @@ class ControlledSpatialPlugin:
             nav['escape_translation_y'] = None
             nav['escape_translation_yaw'] = None
             nav['escape_translation_distance_m'] = 0.0
+            nav['escape_shift_limit_m'] = 0.0
             nav['escape_hazard_start'] = 0
             nav['escape_reselections'] = 0
             if lateral is not None:
                 nav['escape_stage'] = 'lateral'
                 nav['escape_side'] = lateral['side']
                 nav['escape_heading'] = preferred_heading
+                nav['escape_shift_limit_m'] = lateral['clearance_m']
             elif candidate is not None:
                 nav['escape_stage'] = 'scan_rotate'
                 nav['escape_side'] = None
@@ -5920,6 +6025,56 @@ class ControlledSpatialPlugin:
             nav['attempt'] += 1
             nav['planning_retry'] = True
             self._start_nav2_planning_locked(nav)
+
+    def _reselect_nav2_unsafe_translation_locked(
+            self, nav, local_message, local_pose, pose):
+        settings = self.nav2_obstacle_settings
+        path_settings = self.nav2_path_preflight_settings
+        half_length, half_width = self._nav2_collision_footprint()
+        try:
+            candidate = unsafe_translation_escape_candidate(
+                local_message,
+                local_pose,
+                half_length,
+                half_width,
+                float(path_settings['collision_cost_threshold']),
+                math.radians(settings['escape_scan_step_deg']),
+                float(settings['rotation_escape_shift_m']),
+                float(path_settings['sample_step_m']),
+            )
+        except Exception as exc:
+            self.last_error = f'Unsafe translation selection failed: {exc}'
+            return False
+        if candidate is None:
+            return False
+        now = time.monotonic()
+        with self.lock:
+            if self.nav is not nav or nav.get('state') != 'escaping':
+                return False
+            reselect_count = int(nav.get('escape_reselections', 0))
+            if reselect_count >= settings['escape_reselect_limit']:
+                return False
+            navigation_heading = normalize_angle(
+                pose['yaw'] + candidate['relative_angle'])
+            nav['escape_reselections'] = reselect_count + 1
+            nav['escape_stage'] = 'unsafe_translate'
+            nav['escape_side'] = None
+            nav['escape_heading'] = navigation_heading
+            nav['escape_start_x'] = pose['x']
+            nav['escape_start_y'] = pose['y']
+            nav['escape_start_yaw'] = pose['yaw']
+            nav['escape_translation_x'] = candidate['translation_x']
+            nav['escape_translation_y'] = candidate['translation_y']
+            nav['escape_translation_yaw'] = navigation_heading
+            nav['escape_translation_distance_m'] = candidate['distance_m']
+            nav['escape_hazard_start'] = candidate['start_hazard']
+            nav['escape_deadline'] = (
+                now + candidate['distance_m']
+                / settings['escape_speed_mps'] + 2.0
+            )
+            self.last_error = ''
+        self._stop_escape_cmd()
+        return True
 
     def _nav2_unsafe_translate_tick(
             self, nav, local_message, local_pose, global_message, pose):
@@ -5983,7 +6138,10 @@ class ControlledSpatialPlugin:
                 if self.nav is not nav:
                     return
                 reselect_count = int(nav.get('escape_reselections', 0))
-                can_reselect = candidate is not None and reselect_count < 2
+                can_reselect = (
+                    candidate is not None
+                    and reselect_count < settings['escape_reselect_limit']
+                )
                 if can_reselect:
                     nav['escape_reselections'] = reselect_count + 1
                     nav['escape_start_x'] = pose['x']
@@ -6085,6 +6243,7 @@ class ControlledSpatialPlugin:
             half_width,
             collision_threshold,
         )
+        start_clear = self._nav2_escape_start_clear()
         if stage == 'unsafe_translate':
             if now >= deadline:
                 self._stop_nav2_escape_wait(
@@ -6101,45 +6260,61 @@ class ControlledSpatialPlugin:
                 self._stop_nav2_escape_wait(nav, 'Lethal start escape timed out')
             return
         if stage == 'lateral':
-            if footprint_clear:
+            if footprint_clear and start_clear:
                 with self.lock:
                     if self.nav is nav:
                         nav['escape_stage'] = 'rotate'
                         nav['escape_heading'] = path_heading
-                        nav['escape_deadline'] = now + settings['escape_max_s']
+                        nav['escape_deadline'] = (
+                            now + settings['escape_max_s'])
                 stage = 'rotate'
                 heading = path_heading
             else:
-                side_heading = local_pose['yaw'] + (
-                    math.pi / 2.0 if side == 'left' else -math.pi / 2.0
-                )
-                side_pose = dict(local_pose)
-                side_pose['yaw'] = side_heading
-                path_settings = {
-                    'front_edge_m': 0.0,
-                    'lookahead_m': settings['escape_shift_m'],
-                    'half_width_m': settings['half_width_m'],
-                    'cost_threshold': collision_threshold,
-                }
-                if forward_obstacle_in_costmap(
-                        local_message, side_pose, path_settings)['detected']:
-                    self._fallback_nav2_scan_escape(
-                        nav, local_message, local_pose, global_message, pose)
-                    return
+                if not footprint_clear:
+                    side_heading = local_pose['yaw'] + (
+                        math.pi / 2.0 if side == 'left' else -math.pi / 2.0
+                    )
+                    side_pose = dict(local_pose)
+                    side_pose['yaw'] = side_heading
+                    side_path_settings = {
+                        'front_edge_m': 0.0,
+                        'lookahead_m': settings['escape_shift_m'],
+                        'half_width_m': settings['half_width_m'],
+                        'cost_threshold': collision_threshold,
+                    }
+                    if forward_obstacle_in_costmap(
+                            local_message,
+                            side_pose,
+                            side_path_settings)['detected']:
+                        self._fallback_nav2_scan_escape(
+                            nav, local_message, local_pose,
+                            global_message, pose)
+                        return
                 start_x = nav.get('escape_start_x')
                 start_y = nav.get('escape_start_y')
                 shifted = (
                     start_x is not None and start_y is not None
-                    and math.hypot(pose['x'] - start_x, pose['y'] - start_y)
-                    >= settings['escape_shift_m']
+                    and math.hypot(
+                        pose['x'] - start_x, pose['y'] - start_y)
+                    >= float(nav.get(
+                        'escape_shift_limit_m',
+                        settings['escape_shift_m']))
                 )
                 if shifted:
-                    self._stop_escape_cmd()
-                    with self.lock:
-                        if self.nav is nav:
-                            nav['escape_stage'] = 'rotate'
-                            nav['escape_heading'] = path_heading
-                            nav['escape_deadline'] = now + settings['escape_max_s']
+                    if start_clear:
+                        self._stop_escape_cmd()
+                        with self.lock:
+                            if self.nav is nav:
+                                nav['escape_stage'] = 'rotate'
+                                nav['escape_heading'] = path_heading
+                                nav['escape_deadline'] = (
+                                    now + settings['escape_max_s'])
+                    else:
+                        self._stop_nav2_escape_wait(
+                            nav,
+                            'Lateral escape exhausted its safe travel limit '
+                            'without clearing the planner start',
+                        )
                     return
                 try:
                     lateral = (
@@ -6151,11 +6326,15 @@ class ControlledSpatialPlugin:
                     self._stop_nav2_escape_wait(
                         nav, f'Lethal start lateral escape failed: {exc}')
                 return
+        if not footprint_clear:
+            if (stage in ('rotate', 'scan_rotate')
+                    and self._reselect_nav2_unsafe_translation_locked(
+                        nav, local_message, local_pose, pose)):
+                return
+            self._stop_nav2_escape_wait(nav, 'Lethal start escape footprint is not clear')
+            return
         if heading is None or path_heading is None:
             self._stop_nav2_escape_wait(nav, 'Lethal start escape has no heading')
-            return
-        if not footprint_clear:
-            self._stop_nav2_escape_wait(nav, 'Lethal start escape footprint is not clear')
             return
         yaw_error = normalize_angle(heading - pose['yaw'])
         if abs(yaw_error) > 0.08:
@@ -6169,8 +6348,14 @@ class ControlledSpatialPlugin:
                 self._stop_nav2_escape_wait(
                     nav, f'Lethal start escape rotation failed: {exc}')
             return
-        if footprint_clear:
+        if footprint_clear and start_clear:
             self._resume_nav2_after_escape(nav)
+            return
+        if not start_clear:
+            self._stop_nav2_escape_wait(
+                nav,
+                'Planner start conflict remained after escape rotation',
+            )
             return
         if stage == 'rotate':
             self._fallback_nav2_scan_escape(
